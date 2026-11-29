@@ -29,32 +29,39 @@ def update_transaction(sender, instance, **kwargs):
         return_amount__isnull=False
     ).aggregate(total=Sum('return_amount'))['total'] or Decimal('0')
 
+    auto_txn = Transaction.objects.filter(
+        user_profile=user_profile,
+        date=date,
+        transaction_type='credit',
+        auto_created=True
+    ).first()
+
     if total_return_amount > 0:
-        Transaction.objects.update_or_create(
-            user_profile=user_profile,
-            date=date,
-            transaction_type='credit',
-            defaults={
-                'description': "Order Delivered",
-                'amount': total_return_amount,
-                'auto_created': True
-            }
-        )
-    else:
-        Transaction.objects.filter(
-            user_profile=user_profile,
-            date=date,
-            transaction_type='credit',
-            auto_created=True
-        ).delete()
+        if auto_txn:
+            auto_txn.amount = total_return_amount
+            auto_txn.description = "Order Delivered"
+            auto_txn.save()
+        else:
+            Transaction.objects.create(
+                user_profile=user_profile,
+                date=date,
+                transaction_type='credit',
+                description="Order Delivered",
+                amount=total_return_amount,
+                auto_created=True
+            )
+    elif auto_txn:
+        auto_txn.delete()
 
 
 @receiver(pre_save, sender=Transaction)
 def store_old_user_profile(sender, instance, **kwargs):
     if instance.pk:
-        instance._old_user_profile = Transaction.objects.get(pk=instance.pk).user_profile
+        old = Transaction.objects.filter(pk=instance.pk).first()
+        instance._old_user_profile = old.user_profile if old else None
     else:
         instance._old_user_profile = None
+
 
 @receiver([post_save, post_delete], sender=Transaction)
 def update_amount_due(sender, instance, **kwargs):
