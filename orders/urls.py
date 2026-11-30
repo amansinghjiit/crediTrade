@@ -20,4 +20,5 @@ urlpatterns = [
     path('make-payment/<int:user_id>/', views.make_payment, name='make_payment'),
     path('transaction-history/<int:user_profile_id>/', views.transaction_history, name='transaction_history'),
     path('export-payment-details/', views.export_payment_details, name='export_payment_details'),
+    path('bulk-entry/', views.bulk_entry, name='bulk_entry'),
 ]

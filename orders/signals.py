@@ -1,89 +1,121 @@
-from django.db.models.signals import post_save, post_delete, pre_save
-from django.dispatch import receiver
-from .models import PendingOrder, DeliveredOrder, Transaction
-from django.db.models import Sum
 from decimal import Decimal
+from django.db import transaction as db_transaction
+from django.db.models import Sum
+from django.db.models.signals import post_delete, post_save, pre_save
+from django.dispatch import receiver
+from accounts.models import UserProfile
+from .models import DeliveredOrder, PendingOrder, Transaction
+
+_DATE_FIELD = DeliveredOrder._meta.get_field('date')
+AUTO_DESCRIPTION = 'Order Delivered'
 
 
 @receiver(post_save, sender=PendingOrder)
 def handle_pending_order_status(sender, instance, **kwargs):
-    if instance.status == 'Delivered':
+    if instance.status != 'Delivered':
+        return
+    with db_transaction.atomic():
         DeliveredOrder.objects.create(
             user_profile=instance.user_profile,
             name=instance.name,
             tracking=instance.tracking,
             model=instance.model,
-            pin=instance.pin
+            pin=instance.pin,
         )
         instance.delete()
 
 
-@receiver([post_save, post_delete], sender=DeliveredOrder)
-def update_transaction(sender, instance, **kwargs):
-    user_profile = instance.user_profile
-    date = instance.date
+def _sync_auto_credit(profile_id, date):
+    with db_transaction.atomic():
+        if not list(UserProfile.objects.select_for_update().filter(pk=profile_id).only('pk')):
+            return
 
-    total_return_amount = DeliveredOrder.objects.filter(
-        user_profile=user_profile,
-        date=date,
-        return_amount__isnull=False
-    ).aggregate(total=Sum('return_amount'))['total'] or Decimal('0')
+        total = DeliveredOrder.objects.filter(
+            user_profile_id=profile_id, date=date,
+        ).aggregate(total=Sum('return_amount'))['total'] or Decimal('0')
 
-    auto_txn = Transaction.objects.filter(
-        user_profile=user_profile,
-        date=date,
-        transaction_type='credit',
-        auto_created=True
-    ).first()
-
-    if total_return_amount > 0:
-        if auto_txn:
-            auto_txn.amount = total_return_amount
-            auto_txn.description = "Order Delivered"
-            auto_txn.save()
-        else:
-            Transaction.objects.create(
-                user_profile=user_profile,
+        autos = list(
+            Transaction.objects.filter(
+                user_profile_id=profile_id,
                 date=date,
                 transaction_type='credit',
-                description="Order Delivered",
-                amount=total_return_amount,
-                auto_created=True
+                auto_created=True,
+            ).order_by('id')
+        )
+
+        if total <= 0:
+            for txn in autos:
+                txn.delete()
+            return
+
+        if not autos:
+            Transaction.objects.create(
+                user_profile_id=profile_id,
+                date=date,
+                transaction_type='credit',
+                description=AUTO_DESCRIPTION,
+                amount=total,
+                auto_created=True,
             )
-    elif auto_txn:
-        auto_txn.delete()
+            return
+
+        keep, *extra = autos
+        if keep.amount != total or keep.description != AUTO_DESCRIPTION:
+            keep.amount = total
+            keep.description = AUTO_DESCRIPTION
+            keep.save()
+        for txn in extra:
+            txn.delete()
+
+
+@receiver(pre_save, sender=DeliveredOrder)
+def remember_old_delivery_key(sender, instance, **kwargs):
+    instance._old_key = None
+    if instance.pk:
+        instance._old_key = (
+            DeliveredOrder.objects.filter(pk=instance.pk)
+            .values_list('user_profile_id', 'date')
+            .first()
+        )
+
+
+@receiver([post_save, post_delete], sender=DeliveredOrder)
+def update_transaction(sender, instance, **kwargs):
+    keys = {(instance.user_profile_id, _DATE_FIELD.to_python(instance.date))}
+    old_key = instance.__dict__.pop('_old_key', None)
+    if old_key:
+        keys.add((old_key[0], _DATE_FIELD.to_python(old_key[1])))
+    for profile_id, date in sorted(keys):
+        _sync_auto_credit(profile_id, date)
 
 
 @receiver(pre_save, sender=Transaction)
 def store_old_user_profile(sender, instance, **kwargs):
+    instance._old_user_profile_id = None
     if instance.pk:
-        old = Transaction.objects.filter(pk=instance.pk).first()
-        instance._old_user_profile = old.user_profile if old else None
-    else:
-        instance._old_user_profile = None
+        instance._old_user_profile_id = (
+            Transaction.objects.filter(pk=instance.pk)
+            .values_list('user_profile_id', flat=True)
+            .first()
+        )
+
+
+def _recalc_amount_due(profile_id):
+    if not profile_id:
+        return
+    totals = {
+        row['transaction_type']: row['total']
+        for row in Transaction.objects.filter(user_profile_id=profile_id)
+        .values('transaction_type')
+        .annotate(total=Sum('amount'))
+    }
+    amount_due = totals.get('credit', Decimal('0')) - totals.get('debit', Decimal('0'))
+    UserProfile.objects.filter(pk=profile_id).update(amount_due=amount_due)  # no-op if profile was cascade-deleted
 
 
 @receiver([post_save, post_delete], sender=Transaction)
 def update_amount_due(sender, instance, **kwargs):
-
-    def recalc(user_profile):
-        if not user_profile:
-            return
-
-        total_credit = Transaction.objects.filter(
-            user_profile=user_profile,
-            transaction_type='credit'
-        ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
-
-        total_debit = Transaction.objects.filter(
-            user_profile=user_profile,
-            transaction_type='debit'
-        ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
-
-        user_profile.amount_due = total_credit - total_debit
-        user_profile.save(update_fields=['amount_due'])
-
-    recalc(instance.user_profile)
-
-    if hasattr(instance, '_old_user_profile'):
-        recalc(instance._old_user_profile)
+    _recalc_amount_due(instance.user_profile_id)
+    old_id = getattr(instance, '_old_user_profile_id', None)
+    if old_id and old_id != instance.user_profile_id:
+        _recalc_amount_due(old_id)

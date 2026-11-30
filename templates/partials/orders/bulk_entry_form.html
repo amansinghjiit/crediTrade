@@ -1,0 +1,313 @@
+{% load l10n %}
+<form method="post"
+      action="{% url 'bulk_entry' %}"
+      id="bulk-form"
+      hx-post="{% url 'bulk_entry' %}"
+      hx-target="#bulk-form-wrap"
+      hx-swap="innerHTML"
+      hx-disabled-elt="find button[type=submit]">
+    {% csrf_token %}
+
+    <div class="modal-body">
+        {% if bulk_errors %}
+            <div class="alert alert-danger py-2 small mb-3" role="alert">
+                {% for e in bulk_errors %}<div>{{ e }}</div>{% endfor %}
+            </div>
+        {% endif %}
+
+        <div class="row mb-3">
+            <div class="col-12 col-sm-4 mb-3 mb-sm-0">
+                <label for="bulk-date" class="form-label">Date</label>
+                <input id="bulk-date" type="date" name="date" class="form-control text-black fw-semibold"
+                       value="{{ bulk_form.date }}" required>
+            </div>
+            <div class="col-6 col-sm-4">
+                <label for="bulk-type" class="form-label">Type</label>
+                <select id="bulk-type" name="type" class="form-select text-black fw-semibold">
+                    <option value="debit" {% if bulk_form.type == 'debit' %}selected{% endif %}>Debit</option>
+                    <option value="credit" {% if bulk_form.type == 'credit' %}selected{% endif %}>Credit</option>
+                </select>
+            </div>
+            <div class="col-6 col-sm-4">
+                <label for="bulk-description" class="form-label">Description</label>
+                <select id="bulk-description" name="description" class="form-select text-black fw-semibold">
+                    {% for d in bulk_descriptions %}
+                        <option value="{{ d }}" {% if bulk_form.description == d %}selected{% endif %}>{{ d }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+        </div>
+
+        <div class="bg-light border rounded p-2 mb-3">
+            <textarea id="bulk-paste" class="form-control text-black fw-semibold mb-2" rows="2"
+                      placeholder="Paste data here" aria-label="Paste data"></textarea>
+            <div class="d-flex justify-content-between">
+                <button type="button" class="btn btn-sm btn-dark" data-action="import">Import</button>
+                <button type="button" class="btn btn-sm btn-outline-dark" data-action="add">Add Row</button>
+            </div>
+        </div>
+
+        <datalist id="bulk-users">
+            {% for p in bulk_profiles %}<option value="{{ p.name }}" data-due="{{ p.amount_due|unlocalize }}"></option>{% endfor %}
+        </datalist>
+
+        <div id="bulk-empty" class="text-center text-muted small border rounded py-2">No Entries</div>
+        <div id="bulk-rows"></div>
+
+        <template id="bulk-row-tpl">
+            <div class="d-flex gap-2 mb-2 bulk-row">
+                <input type="text" name="name" class="form-control text-black fw-semibold" list="bulk-users"
+                       placeholder="Name" autocomplete="off">
+                <input type="text" name="amount" class="form-control text-black fw-semibold text-end w-50"
+                       inputmode="decimal" placeholder="Amount">
+                <button type="button" class="btn btn-sm btn-outline-danger px-2" data-action="remove" aria-label="Remove row">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+        </template>
+
+        {{ bulk_rows|json_script:"bulk-init" }}
+    </div>
+
+    <div class="modal-footer border-0 justify-content-between">
+        <div class="d-flex flex-wrap gap-1">
+            <span class="badge bg-light text-dark border">Entries: <span id="bulk-count">0</span></span>
+            <span class="badge bg-light text-dark border">Total: ₹<span id="bulk-total">0</span></span>
+            <span id="bulk-unmatched" class="badge bg-danger d-none"></span>
+        </div>
+        <div class="d-flex gap-2">
+            <button type="button" class="btn btn-sm bg-danger text-white" data-action="clear">Clear</button>
+            <button type="submit" class="btn btn-sm bg-success text-white">Save</button>
+        </div>
+    </div>
+</form>
+
+<script>
+(() => {
+    const form = document.getElementById('bulk-form');
+    if (!form) return;
+
+    const MAX_ROWS = 200;
+    const $ = (s) => form.querySelector(s);
+    const rowsEl = $('#bulk-rows');
+    const countEl = $('#bulk-count');
+    const totalEl = $('#bulk-total');
+    const unmatchedEl = $('#bulk-unmatched');
+    const emptyEl = $('#bulk-empty');
+    const confirmEl = () => document.getElementById('bulkConfirmModal');
+    const norm = (s) => (s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const fmt = (n) => n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+    const num = (s) => parseFloat(s.replace(/,/g, ''));
+    const field = (row, name) => row.querySelector(`[name=${name}]`);
+    const selected = (id) => $(id).selectedOptions[0].textContent;
+
+    const users = new Map([...form.querySelectorAll('#bulk-users option')].map((o) => [
+        norm(o.value),
+        { name: o.value, due: Number(o.dataset.due) || 0 },
+    ]));
+
+    const setConfirmBusy = (on) => {
+        const el = confirmEl();
+        if (!el) return;
+        const ok = el.querySelector('[data-role=ok]');
+        el.dataset.busy = on ? '1' : '';
+        ok.disabled = on;
+        ok.textContent = on ? 'Processing' : 'Save';
+        ok.style.opacity = on ? '0.6' : '1';
+        el.querySelector('[data-role=cancel]').disabled = on;
+        el.querySelector('.btn-close')?.toggleAttribute('disabled', on);
+    };
+
+    function dialog({ title, message, detail = '', list = [], onConfirm }) {
+        const el = confirmEl();
+        if (!el || !window.bootstrap) {
+            return onConfirm ? confirm(message) && onConfirm() : alert(message);
+        }
+        const part = (r) => el.querySelector(`[data-role=${r}]`);
+        const modal = bootstrap.Modal.getOrCreateInstance(el);
+
+        if (!el.dataset.busyGuard) {
+            el.dataset.busyGuard = '1';
+            el.addEventListener('hide.bs.modal', (ev) => { if (el.dataset.busy) ev.preventDefault(); });
+        }
+
+        setConfirmBusy(false);
+        part('title').textContent = title;
+        part('message').textContent = message;
+        part('detail').textContent = detail;
+        part('detail').classList.toggle('d-none', !detail);
+        part('cancel').textContent = onConfirm ? 'Cancel' : 'Close';
+        part('ok').classList.toggle('d-none', !onConfirm);
+        part('ok').onclick = onConfirm ? () => { setConfirmBusy(true); onConfirm(); } : null;
+
+        part('rows').replaceChildren(...list.map((r) => {
+            const tr = document.createElement('tr');
+            if (r.due === 0) tr.className = 'table-warning';
+            [r.name, fmt(r.amount), fmt(r.due)].forEach((text, i) => {
+                const td = document.createElement('td');
+                td.textContent = text;
+                if (i) td.className = 'text-end';
+                tr.append(td);
+            });
+            return tr;
+        }));
+        part('table').classList.toggle('d-none', !list.length);
+
+        el.addEventListener('hidden.bs.modal', () => {
+            if (document.getElementById('bulkEntryModal')?.classList.contains('show')) {
+                document.body.classList.add('modal-open');
+            }
+        }, { once: true });
+
+        modal.show();
+        requestAnimationFrame(() => {
+            [...document.querySelectorAll('.modal-backdrop')].pop()?.style.setProperty('z-index', '1060');
+        });
+    }
+    const notice = (message) => dialog({ title: 'Bulk Entry', message });
+
+    const read = () => [...rowsEl.children].map((row) => {
+        const el = field(row, 'name');
+        const name = el.value.trim();
+        const amountText = field(row, 'amount').value.trim();
+        const amount = num(amountText);
+        const user = users.get(norm(name));
+        return {
+            el, user, amount,
+            bad: name ? !user : amountText !== '',
+            counted: !!name && Number.isFinite(amount),
+        };
+    });
+
+    function update() {
+        const data = read();
+        let count = 0, total = 0, invalid = 0;
+        for (const r of data) {
+            const good = !!r.user;
+            r.el.classList.toggle('bg-opacity-25', good || r.bad);
+            for (const c of ['bg-success', 'border-success']) r.el.classList.toggle(c, good);
+            for (const c of ['bg-danger', 'border-danger']) r.el.classList.toggle(c, r.bad);
+            if (r.bad) invalid++;
+            if (r.counted) { count++; total += r.amount; }
+        }
+        countEl.textContent = count;
+        totalEl.textContent = fmt(total);
+        unmatchedEl.textContent = `${invalid} unmatched`;
+        unmatchedEl.classList.toggle('d-none', !invalid);
+        emptyEl.classList.toggle('d-none', data.length > 0);
+        return { data, count, total, invalid };
+    }
+
+    const canonical = (el) => {
+        const name = users.get(norm(el.value))?.name;
+        if (name && name !== el.value) el.value = name;
+    };
+
+    const makeRow = ({ name = '', amount = '' } = {}) => {
+        const row = $('#bulk-row-tpl').content.firstElementChild.cloneNode(true);
+        field(row, 'name').value = users.get(norm(name))?.name ?? name;
+        field(row, 'amount').value = amount;
+        return row;
+    };
+    const isBlank = (row) => !field(row, 'name').value.trim() && !field(row, 'amount').value.trim();
+
+    function parse(text) {
+        return text.split(/\r?\n/).flatMap((raw) => {
+            const line = raw.trim();
+            if (!line) return [];
+            let name = line, amount = '';
+            if (line.includes('\t')) {
+                const parts = line.split('\t').map((p) => p.trim());
+                name = parts[0];
+                amount = parts.slice(1).reverse().find(Boolean) || '';
+            } else {
+                const m = line.match(/^(.*?)[\s,;:|-]+([₹\d][\d,.\s₹]*)$/);
+                if (m) [, name, amount] = m;
+            }
+            return [{ name: name.replace(/\s+/g, ' ').trim(), amount: amount.replace(/[^0-9.]/g, '') }];
+        });
+    }
+
+    const actions = {
+        add() {
+            if (rowsEl.children.length >= MAX_ROWS) return notice(`Maximum ${MAX_ROWS} rows allowed.`);
+            const row = makeRow();
+            rowsEl.append(row);
+            field(row, 'name').focus();
+        },
+        remove: (btn) => btn.closest('.bulk-row').remove(),
+        import() {
+            const paste = $('#bulk-paste');
+            let pairs = parse(paste.value);
+            if (!pairs.length) return paste.focus();
+
+            const blanks = [...rowsEl.children].filter(isBlank);
+            const room = MAX_ROWS - rowsEl.children.length + blanks.length;
+            if (pairs.length > room) {
+                notice(`Maximum ${MAX_ROWS} rows allowed. Only the first ${room} entries were imported.`);
+                pairs = pairs.slice(0, room);
+            }
+            blanks.forEach((row, i) => pairs[i] && rowsEl.replaceChild(makeRow(pairs[i]), row));
+            rowsEl.append(...pairs.slice(blanks.length).map(makeRow));
+            paste.value = '';
+        },
+        clear() {
+            form.reset();
+            rowsEl.replaceChildren();
+            $('.alert')?.remove();
+        },
+    };
+
+    form.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-action]');
+        if (!btn) return;
+        actions[btn.dataset.action]?.(btn);
+        update();
+    });
+
+    form.addEventListener('input', (e) => {
+        if (!rowsEl.contains(e.target)) return;
+        if (e.target.name === 'name') canonical(e.target);
+        update();
+    });
+
+    rowsEl.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        const row = e.target.closest('.bulk-row');
+        if (!row) return;
+        if (e.target.name !== 'amount') return field(row, 'amount').focus();
+        const next = row.nextElementSibling;
+        next ? field(next, 'name').focus() : (actions.add(), update());
+    });
+
+    form.addEventListener('htmx:confirm', (e) => {
+        e.preventDefault();
+        rowsEl.querySelectorAll('[name=name]').forEach(canonical);
+        const { data, count, total, invalid } = update();
+
+        if (invalid) return notice(`${invalid} entr${invalid > 1 ? 'ies are' : 'y is'} missing a name. Please select a user for each amount.`);
+        if (!count) return notice('There are no entries to save.');
+
+        dialog({
+            title: 'Confirm Save',
+            message: `Save ${count} entries totalling ₹${fmt(total)}?`,
+            detail: [selected('#bulk-type'), selected('#bulk-description'), $('#bulk-date').value].join(' · '),
+            list: data.filter((r) => r.counted).map((r) => ({ name: r.user.name, amount: r.amount, due: r.user.due })),
+            onConfirm: () => e.detail.issueRequest(true),
+        });
+    });
+
+    form.addEventListener('htmx:afterRequest', (e) => {
+        if (e.target !== form || e.detail.xhr?.getResponseHeader('HX-Redirect')) return;
+        setConfirmBusy(false);
+        const el = confirmEl();
+        if (el) bootstrap.Modal.getInstance(el)?.hide();
+    });
+
+    JSON.parse($('#bulk-init').textContent)
+        .filter((r) => r.name || r.amount)
+        .forEach((r) => rowsEl.append(makeRow(r)));
+    update();
+})();
+</script>
